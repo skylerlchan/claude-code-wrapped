@@ -700,7 +700,7 @@ background:radial-gradient(900px 500px at 100% 0%,rgba(217,119,87,.28),transpare
 .hero{font-family:var(--serif);font-size:140px;line-height:.85;letter-spacing:-.02em}
 .sub{font-size:22px;color:var(--dim);margin-top:10px}
 .row{display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:28px;border-top:1px solid var(--line);padding-top:22px}
-.row div{display:flex;flex-direction:column;min-width:0}.row b{font-family:var(--serif);font-weight:400;font-size:44px;line-height:1.05;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row div{display:flex;flex-direction:column;min-width:0}.row b{font-family:var(--serif);font-weight:400;font-size:38px;line-height:1.05;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .row span{color:var(--dim);font-size:15px}
 .p{font-size:21px;color:var(--ok)}
 </style></head><body><div class="c">
