@@ -140,18 +140,78 @@ def find_typos(prompts):
     return [(w, c) for c, w in sorted(hits, reverse=True)[:3]]
 
 
-def count_absolutely_right(rs, year):
-    total = 0
-    for r in rs:
-        d = r / "projects"
-        if not d.is_dir(): continue
-        try:
-            out = subprocess.run(["grep", "-rhoF", "--include=*.jsonl", "re absolutely right", str(d)],
-                                 capture_output=True, text=True, timeout=120).stdout
-            total += out.count("\n")
-        except Exception:
-            pass
-    return total
+def scan_transcripts(rs, year):
+    """One pass over every transcript still on disk.
+
+    Claude Code writes one API response as several lines (thinking, text, each
+    tool call) and repeats the same usage on every line. We count each message
+    id once. We also sum per line, to measure how much stats-cache.json
+    overcounts (it adds every line).
+    """
+    dirs, seen_dir = [], set()
+    cand = [r / "projects" for r in rs] + [p / "projects" for p in HOME.glob(".claude*") if p.is_dir()]
+    for d in cand:
+        if d.is_dir():
+            rp = d.resolve()
+            if rp not in seen_dir:
+                seen_dir.add(rp); dirs.append(d)
+    T = dict(dedup=collections.Counter(), perline=collections.Counter(), cost=collections.Counter(),
+             model_tokens=collections.Counter(), model_cost=collections.Counter(), out_main=0, out_sub=0,
+             agents=0, agent_bg=0, workflows=0, sendmsg=0, taskstop=0, agents_by_msg=collections.Counter(),
+             absolutely_right=0, first=None, subagent_files=0, tool_names=collections.Counter())
+    seen = set(); ys = str(year)
+    for d in dirs:
+        for f in d.rglob("*.jsonl"):
+            issub = "subagents" in f.parts
+            if issub: T["subagent_files"] += 1
+            try: fh = f.open(errors="ignore")
+            except Exception: continue
+            with fh:
+                for line in fh:
+                    if '"assistant"' not in line: continue
+                    try: e = json.loads(line)
+                    except Exception: continue
+                    if e.get("type") != "assistant": continue
+                    ts = e.get("timestamp")
+                    if not ts: continue
+                    try: day = dt.datetime.fromisoformat(ts.replace("Z", "+00:00")).astimezone().strftime("%Y-%m-%d")
+                    except Exception: continue
+                    if not day.startswith(ys): continue
+                    if T["first"] is None or day < T["first"]: T["first"] = day
+                    m = e.get("message") or {}
+                    u = m.get("usage") or {}
+                    mid = m.get("id") or e.get("uuid")
+                    tok = sum((u.get(k) or 0) for k in ("input_tokens", "output_tokens",
+                                                           "cache_read_input_tokens", "cache_creation_input_tokens"))
+                    T["perline"][day] += tok
+                    for b in m.get("content") or []:
+                        if not isinstance(b, dict): continue
+                        if b.get("type") == "tool_use":
+                            n = b.get("name", ""); T["tool_names"][n] += 1
+                            if n in ("Agent", "Task"):
+                                T["agents"] += 1; T["agents_by_msg"][mid] += 1
+                                if (b.get("input") or {}).get("run_in_background"): T["agent_bg"] += 1
+                            elif n == "Workflow": T["workflows"] += 1
+                            elif n == "SendMessage": T["sendmsg"] += 1
+                            elif n in ("TaskStop", "KillShell"): T["taskstop"] += 1
+                        elif b.get("type") == "text" and "absolutely right" in (b.get("text") or "").lower():
+                            T["absolutely_right"] += 1
+                    if mid in seen: continue
+                    seen.add(mid)
+                    model = m.get("model") or ""
+                    if model.startswith("<"): continue
+                    T["dedup"][day] += tok
+                    T["model_tokens"][model] += tok
+                    if issub: T["out_sub"] += u.get("output_tokens") or 0
+                    else: T["out_main"] += u.get("output_tokens") or 0
+                    pr = price(model)
+                    if pr:
+                        i, o, cr = pr
+                        c = ((u.get("input_tokens") or 0) * i + (u.get("output_tokens") or 0) * o +
+                             (u.get("cache_read_input_tokens") or 0) * cr +
+                             (u.get("cache_creation_input_tokens") or 0) * i * 1.25) / 1e6
+                        T["cost"][day] += c; T["model_cost"][model] += c
+    return T
 
 
 def compute(year):
@@ -180,30 +240,59 @@ def compute(year):
     for a in days: months[int(a["date"][5:7])] += a.get("messageCount", 0)
     S["months"] = [months.get(m, 0) for m in range(1, 13)]
 
-    # tokens + cost; scale all-time model totals to this year using dailyModelTokens
+    # --- tokens + cost, counted once per message -------------------------------
+    # Transcripts give exact numbers but Claude Code deletes them after ~30 days.
+    # stats-cache.json keeps every day but adds each line of a split message, so it
+    # overcounts. We measure that overcount (r) on the transcripts still on disk and
+    # divide the cache by it for days the transcripts no longer cover.
+    T = scan_transcripts(rs, year)
+    r = (sum(T["perline"].values()) / sum(T["dedup"].values())) if sum(T["dedup"].values()) else 1.0
+    r = max(r, 1.0)
     models = (st or {}).get("models", {})
     dmt = (st or {}).get("dmt", {})
-    frac = 1.0
-    if dmt:
-        tot = sum(dmt.values()); yr = sum(v for d, v in dmt.items() if d.startswith(ys))
-        if tot: frac = yr / tot
-    if st and st.get("first") and st["first"][:4] == ys: frac = 1.0
-    rows, cost, tokens, written = [], 0.0, 0, 0
+    cache_tok = cache_cost = 0.0
+    model_rows = collections.Counter(); model_cost = collections.Counter()
     for m, u in models.items():
-        t = sum(u.get(k, 0) for k in ("inputTokens", "outputTokens", "cacheReadInputTokens",
-                                       "cacheCreationInputTokens")) * frac
-        if t <= 0: continue
-        tokens += t; written += u.get("outputTokens", 0) * frac
-        pr = price(m); c = 0
+        t = sum(u.get(k, 0) for k in ("inputTokens", "outputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"))
+        pr = price(m); c = 0.0
         if pr:
             i, o, cr = pr
-            c = (u.get("inputTokens", 0) * i + u.get("outputTokens", 0) * o +
-                 u.get("cacheReadInputTokens", 0) * cr + u.get("cacheCreationInputTokens", 0) * i * 1.25) / 1e6 * frac
-        cost += c
-        if m.startswith("claude"): rows.append((t, PRETTY(m), c))
-    rows.sort(reverse=True)
+            c = (u.get("inputTokens", 0) * i + u.get("outputTokens", 0) * o + u.get("cacheReadInputTokens", 0) * cr +
+                 u.get("cacheCreationInputTokens", 0) * i * 1.25) / 1e6
+        cache_tok += t; cache_cost += c; model_rows[m] = t / r; model_cost[m] = c / r
+    rate = cache_cost / cache_tok if cache_tok else 0.0  # $ per cache token, model mix included
+    tokens = cost = 0.0
+    year_days = {d for d in dmt if d.startswith(ys)} | set(T["dedup"])
+    for d in year_days:
+        exact = T["dedup"].get(d, 0); est = dmt.get(d, 0) / r
+        if est > exact:
+            tokens += est; cost += T["cost"].get(d, 0) + (est - exact) * rate
+        else:
+            tokens += exact; cost += T["cost"].get(d, 0)
+    # days before dailyModelTokens existed: only all-time totals remain
+    early = max(cache_tok - sum(dmt.values()), 0) / r
+    if st and st.get("first") and st["first"][:4] == ys and early > 0:
+        tokens += early; cost += early * rate
+    for m, t in T["model_tokens"].items():
+        model_rows[m] = max(model_rows[m], t)
+    rows = sorted(((t, PRETTY(m), 0) for m, t in model_rows.items() if m.startswith("claude") and t > 0), reverse=True)
     S["models"] = rows[:5]; S["n_models"] = len(rows)
-    S["tokens"] = tokens; S["written"] = written; S["cost"] = cost
+    S["tokens"] = tokens; S["cost"] = cost; S["overcount"] = r
+    S["stats_tokens"] = sum(v for d, v in dmt.items() if d.startswith(ys)) + (
+        max(cache_tok - sum(dmt.values()), 0) if st and st.get("first") and st["first"][:4] == ys else 0)
+    S["written"] = sum(u.get("outputTokens", 0) for u in models.values()) / r
+
+    # --- swarm (only transcripts still on disk) --------------------------------
+    abm = T["agents_by_msg"]
+    S["agents"] = T["agents"]; S["agent_bg"] = T["agent_bg"]; S["workflows"] = T["workflows"]
+    S["sendmsg"] = T["sendmsg"]; S["taskstop"] = T["taskstop"]
+    S["max_parallel"] = max(abm.values()) if abm else 0
+    S["fanouts"] = sum(1 for v in abm.values() if v >= 5)
+    out_all = T["out_main"] + T["out_sub"]
+    S["sub_share"] = T["out_sub"] / out_all if out_all else 0
+    S["swarm_since"] = T["first"]
+    S["shell"] = T["tool_names"].get("Bash", 0)
+    S["absolutely_right_tx"] = T["absolutely_right"]
 
     hours = (st or {}).get("hours", {})
     S["hours"] = [int(hours.get(str(h), hours.get(h, 0)) or 0) for h in range(24)]
@@ -236,7 +325,20 @@ def compute(year):
     pc = collections.Counter(n for n in (project_name(h.get("project")) for h in H) if n)
     S["projects"] = pc.most_common(5)
     S["n_projects"] = len(pc)
-    S["absolutely_right"] = count_absolutely_right(rs, year)
+    S["absolutely_right"] = S.pop("absolutely_right_tx")
+    # most different sessions you typed into within one 15-minute window
+    buckets = collections.defaultdict(set); per_day = collections.defaultdict(set)
+    for h in H:
+        if not h.get("sessionId"): continue
+        buckets[h["timestamp"] // 900000].add(h["sessionId"])
+        per_day[dt.datetime.fromtimestamp(h["timestamp"] / 1000).date()].add(h["sessionId"])
+    if buckets:
+        k = max(buckets, key=lambda k: len(buckets[k]))
+        S["peak_concurrent"] = len(buckets[k])
+        S["peak_concurrent_at"] = dt.datetime.fromtimestamp(k * 900).strftime("%b %-d, %-I:%M %p")
+    else:
+        S["peak_concurrent"], S["peak_concurrent_at"] = 0, ""
+    S["max_sessions_day"] = max((len(v) for v in per_day.values()), default=0)
     return S
 
 
@@ -255,8 +357,8 @@ def demo(year):
 
 PERSONAS = [
     # key, label, blurb, score(S)
-    ("swarm", "The Swarm Runner", "You don't have a conversation with Claude. You run a fleet. {spd:.0f} sessions on an average day.",
-     lambda S: (S["sessions"] / max(S["active_days"], 1)) / 15),
+    ("swarm", "The Swarm Runner", "You don't have a conversation with Claude. You run a fleet. Up to {mp} agents at once, {spd:.0f} sessions on an average day.",
+     lambda S: max((S["sessions"] / max(S["active_days"], 1)) / 15, S.get("max_parallel", 0) / 6, S.get("agents", 0) / 300)),
     ("typo", "The Typo Speedrunner", "You type faster than you spell. Claude understood \"{typo}\" {typo_n:,} times and never said a word.",
      lambda S: min((S["typos"][0][1] if S["typos"] else 0) / 60, 3)),
     ("night", "The 3 AM Shipper", "{night:,} sessions started between midnight and 5 AM. Your commits have a bedtime. You don't.",
@@ -289,11 +391,12 @@ def build(S):
     _, pkey, plabel, pblurb = score[0]
     typo, typo_n = (S["typos"][0] if S["typos"] else ("", 0))
     pblurb = pblurb.format(spd=S["sessions"] / max(S["active_days"], 1), typo=typo, typo_n=typo_n, night=S["night"],
-                           swears=S["swears"], please=S["please"], ld=S["longest_days"], tools=S["tools"])
+                           swears=S["swears"], please=S["please"], ld=S["longest_days"], tools=S["tools"], mp=S.get("max_parallel", 0))
     tweet_lines = [f"my claude code wrapped {S['year']}:", ""]
     tweet_lines.append(f"{fmt_big(S['tokens'])} tokens")
     if S["cost"] >= 100: tweet_lines.append(f"~${S['cost']:,.0f} at API prices")
     tweet_lines.append(f"{S['sessions']:,} sessions, {S['streak']}-day streak")
+    if S.get("max_parallel", 0) >= 3: tweet_lines.append(f"{S['agents']:,} subagents, up to {S['max_parallel']} running at once")
     if typo: tweet_lines.append(f"top typo: \"{typo}\" ({typo_n}x)")
     ar = S["absolutely_right"]
     if ar: tweet_lines.append(f"claude said \"you're absolutely right\" {'only ' if ar < 50 else ''}{ar:,} times" + (" (growth)" if ar < 50 else ""))
@@ -330,7 +433,7 @@ def build(S):
     funny_html = "".join(f'<div class="fs"><b>{n:,}</b><span>{e(l)}</span></div>' for n, l in funny[:6])
 
     cost_line = (f'<div class="huge accent">${S["cost"]:,.0f}</div><p class="dim">What {fmt_big(S["tokens"])} tokens would cost at API list prices. '
-                 f'Cache reads included. Your subscription took that hit for you.</p>') if S["cost"] >= 1 else ""
+                 f'Each message counted once, cache reads included. Your subscription took that hit for you.</p>') if S["cost"] >= 1 else ""
     top_day = S["top_day"]
     top_day_txt = (f"Your biggest day was {dt.date.fromisoformat(top_day[0]).strftime('%B %-d')}: "
                    f"{top_day[1]:,} messages across {top_day[2]:,} sessions.") if top_day else ""
@@ -348,11 +451,21 @@ def build(S):
         REPO=REPO, FIRST=first_txt, NOVELS=f"{S['words'] / 90000:.1f}",
         TYPOLINE=(f"Your signature spellings:" if S["typos"] else "Zero typos found. Suspicious."),
         LONGP=f"{S['longest_prompt']:,}",
+        STATS_TOKENS=fmt_big(S.get("stats_tokens", 0)), OVER=f'{S.get("overcount", 1):.1f}',
+        OVERBLOCK=(OVERCOUNT_HTML if S.get("overcount", 1) >= 1.2 and S.get("stats_tokens", 0) > S["tokens"] * 1.1 else ""),
+        SWARMBLOCK=(SWARM_HTML if S.get("agents", 0) > 0 else ""),
+        AGENTS=f'{S.get("agents", 0):,}', MAXPAR=str(S.get("max_parallel", 0)), FANOUTS=str(S.get("fanouts", 0)),
+        BG=f'{S.get("agent_bg", 0):,}', WF=str(S.get("workflows", 0)), SENDMSG=str(S.get("sendmsg", 0)),
+        KILLED=str(S.get("taskstop", 0)), SUBSHARE=f'{S.get("sub_share", 0) * 100:.0f}%',
+        PEAKC=str(S.get("peak_concurrent", 0)), PEAKCAT=S.get("peak_concurrent_at", ""),
+        MAXDAY=str(S.get("max_sessions_day", 0)), SHELL=f'{S.get("shell", 0):,}',
+        SWARMSINCE=(dt.date.fromisoformat(S["swarm_since"]).strftime("%B %-d") if S.get("swarm_since") else "the start"),
         CARD_TYPO=(f'<div><b>“{e(typo)}”</b><span>top typo · {typo_n}×</span></div>' if typo else
                    f'<div><b>{S["streak"]}</b><span>day streak</span></div>'),
     )
     page = PAGE
-    for k, v in V.items(): page = page.replace("{{" + k + "}}", v)
+    for _ in range(2):
+        for k, v in V.items(): page = page.replace("{{" + k + "}}", v)
     card = CARD
     for k, v in V.items(): card = card.replace("{{" + k + "}}", v)
     return page, card, tweet
@@ -374,7 +487,7 @@ PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name=
 .turn{display:flex;flex-direction:column;gap:12px}
 .prompt{background:var(--panel);border-left:2px solid var(--dim);padding:10px 14px;border-radius:4px;color:var(--fg)}
 .prompt::before{content:"> ";color:var(--dim)}
-.tool{display:flex;gap:10px;align-items:baseline}.tool .dot{color:var(--ok)}.tool b{font-weight:700}
+.tool{display:flex;gap:10px;align-items:baseline}.tool .dot{color:var(--ok)}.tool .dot.warn{color:var(--warn)}.tool b{font-weight:700}
 .res{padding-left:22px;color:var(--dim);position:relative}.res::before{content:"⎿";position:absolute;left:2px}
 .say{display:flex;gap:10px}.say .dot{color:var(--fg)}
 .huge{font-family:var(--serif);font-size:clamp(64px,16vw,150px);line-height:.9;letter-spacing:-.02em;font-variant-numeric:tabular-nums}
@@ -429,6 +542,7 @@ ul.todo{list-style:none;margin:0;padding:0 0 0 22px;display:flex;flex-direction:
 <div class="turn"><div class="tool"><span class="dot">●</span><span><b>Bash</b>(estimate --what-if-you-paid-api-prices)</span></div>
 {{COST_BLOCK}}
 <div class="stats"><div><b>{{TOKENS}}</b><span>tokens read and written</span></div><div><b>{{WRITTEN}}</b><span>tokens I wrote for you</span></div></div></div>
+{{OVERBLOCK}}
 
 <div class="turn"><div class="tool"><span class="dot">●</span><span><b>Update Todos</b></span></div>
 <h2>Your #1 project was <em>{{TOPPROJ}}</em>.</h2><ul class="todo">{{TODOS}}</ul>
@@ -445,6 +559,7 @@ ul.todo{list-style:none;margin:0;padding:0 0 0 22px;display:flex;flex-direction:
 <div class="hours" role="img" aria-label="Sessions by hour of day">{{HOURS}}</div><div class="axis"><span>12a</span><span>6a</span><span>12p</span><span>6p</span><span>11p</span></div>
 <div class="res">{{NIGHT}} sessions started between midnight and 5 AM. I don't sleep. Apparently neither do you.</div></div>
 
+{{SWARMBLOCK}}
 <div class="turn"><div class="tool"><span class="dot">●</span><span><b>Context</b> left until auto-compact: 0%</span></div>
 <div class="huge">{{LONGD}} days</div><h2>Your longest session. {{LONGM}} messages without closing the tab.</h2></div>
 
@@ -484,11 +599,24 @@ background:radial-gradient(900px 500px at 100% 0%,rgba(217,119,87,.28),transpare
 .p{font-size:22px}.p em{font-style:normal;color:var(--accent);font-weight:700}
 </style></head><body><div class="c">
 <div class="top"><b><span class="accent">✻</span>Claude Code Wrapped {{YEAR}}</b><span class="dim">{{REPO}}</span></div>
-<div><div class="hero"><span class="accent">{{TOKENS}}</span> tokens</div><div class="sub">{{SESSIONS}} sessions · {{MESSAGES}} messages · {{DAYS}} days</div></div>
+<div><div class="hero"><span class="accent">{{TOKENS}}</span> tokens</div><div class="sub">{{SESSIONS}} sessions · {{TOOLS}} tool calls · {{DAYS}} days</div></div>
 <div class="row"><div><b>{{COST_SHORT}}</b><span>at API prices</span></div><div><b>{{STREAK}}</b><span>day streak</span></div>
 {{CARD_TYPO}}<div><b>{{TOPMODEL}}</b><span>top model</span></div></div>
 <div class="p">Personality: <em>{{PLABEL}}</em></div>
 </div></body></html>"""
+
+
+OVERCOUNT_HTML = """<div class="turn"><div class="tool"><span class="dot warn">●</span><span><b>Fact check</b>(/stats)</span></div>
+<h2>Your /stats says <em>{{STATS_TOKENS}}</em>. The real number is {{TOKENS}}.</h2>
+<div class="res">Claude Code saves one reply as several lines and repeats the token count on each one. /stats adds them all up, so it counts your tokens {{OVER}}x. Every number on this page counts each message once.</div></div>"""
+
+SWARM_HTML = """<div class="turn"><div class="tool"><span class="dot">●</span><span><b>Agent</b>(count your swarm)</span></div>
+<h2>You launched <em>{{AGENTS}}</em> subagents. Up to {{MAXPAR}} at once.</h2>
+<div class="stats"><div><b>{{MAXPAR}}</b><span>agents from a single message</span></div><div><b>{{FANOUTS}}</b><span>times you fanned out to 5 or more</span></div>
+<div><b>{{BG}}</b><span>agents sent to the background</span></div><div><b>{{WF}}</b><span>multi-agent workflows</span></div>
+<div><b>{{SENDMSG}}</b><span>messages your agents sent each other</span></div><div><b>{{KILLED}}</b><span>agents you had to kill</span></div>
+<div><b>{{PEAKC}}</b><span>sessions you typed into within 15 minutes ({{PEAKCAT}})</span></div><div><b>{{SUBSHARE}}</b><span>of my writing was done by subagents</span></div></div>
+<div class="res">Swarm stats cover transcripts still on disk, since {{SWARMSINCE}}. Claude Code deletes older ones.</div></div>"""
 
 
 def render_png(card_path, png_path):

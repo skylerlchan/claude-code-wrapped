@@ -40,9 +40,14 @@ The Swarm Runner, The Typo Speedrunner, The 3 AM Shipper, The Rage Prompter, The
 
 Everything runs on your machine. The script reads `~/.claude/stats-cache.json`, `~/.claude/history.jsonl` and your local transcripts. It sends nothing anywhere. The only network request is the page loading two Google Fonts.
 
+## Honest numbers
+
+Claude Code's own `/stats` counts your tokens about twice. It saves one reply as several lines (thinking, text, each tool call) and repeats the token usage on every line, and the stats cache adds them all. This tool counts each message once. For days whose transcripts Claude Code already deleted, it divides the cache by the overcount it measures on your remaining transcripts. The page shows both numbers.
+
 ## Caveats
 
 - Claude Code deletes old transcripts after about 30 days by default. Your stats start when its stats cache started, which may be later than your first session.
+- Swarm stats (subagents, parallel agents, workflows) only cover transcripts still on disk.
 - The cost is an estimate at API list prices. It is not what you paid. Cache reads make up much of it.
 - Python 3.8+ with no extra packages. Works on macOS and Linux.
 
