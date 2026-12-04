@@ -1,6 +1,6 @@
 # Claude Code Wrapped
 
-Spotify Wrapped for Claude Code. One command shows your year: tokens, what it would have cost at API prices, your streak, your top model, your worst typo, and how many times you swore at Claude.
+Spotify Wrapped for Claude Code. One command shows your year: what it would have cost at API prices, your personality, your relationship status with each model, your swarm of subagents, your word of the year, and the projects you abandoned.
 
 ![Demo share card](assets/demo-card.png)
 
@@ -28,7 +28,14 @@ python3 ~/.claude/skills/claude-code-wrapped/scripts/wrapped.py
 
 ## What you get
 
-- **A full Wrapped page** that looks like a Claude Code session. It covers sessions, cost, projects, models, peak hour, your longest session, your typos and your personality type.
+- **A full Wrapped page** that looks like a Claude Code session:
+  - **The bill:** your year at API prices, counted honestly (see below)
+  - **Fact check:** what `/stats` claims vs. the real number
+  - **Project trading cards** with a Ship Power score, plus a **graveyard** of projects you stopped talking about
+  - **Relationship status:** Married to Opus, Love triangle, It's complicated
+  - **Your swarm:** subagents, most agents at once, background agents, workflows, agents you had to kill
+  - **Receipts:** word of the year, typos, please, swears, "You're absolutely right", your most unhinged prompt
+  - **Personality type** and your year as a commit message
 - **A 1200x675 share card** sized for X. It needs Chrome or Chromium installed.
 - **A tweet you can post** with one click.
 
@@ -59,6 +66,8 @@ Claude Code's own `/stats` counts your tokens about twice. It saves one reply as
 --demo          made-up numbers, for screenshots
 --no-open       don't open the browser
 --json          print the raw stats
+--private       hide project names and your prompts (use this before sharing screenshots)
+--plan 200      your monthly plan price, to show how many times over you got your money's worth
 ```
 
 Unofficial fan project. Not made by or affiliated with Anthropic. MIT license.

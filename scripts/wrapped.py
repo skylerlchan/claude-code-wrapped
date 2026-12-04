@@ -9,7 +9,7 @@ Usage:
   python3 wrapped.py --year 2026 --out ~/Desktop --no-open
   python3 wrapped.py --demo         # made-up numbers, for screenshots
 """
-import argparse, collections, datetime as dt, html, json, os, re, shutil
+import argparse, collections, datetime as dt, html, json, math, os, re, shutil
 import subprocess, sys, urllib.parse, webbrowser
 from pathlib import Path
 
@@ -37,6 +37,12 @@ KNOWN_TYPOS = {"liek", "pelase", "plese", "wnat", "teh", "adn", "jsut", "waht", 
                "definately", "fucntion", "fiel", "chekc", "mkae", "amke", "nad", "yuo",
                "dont", "doesnt", "isnt", "cant", "wont", "thier", "agian", "lenght"}
 NOT_TYPOS = {"dont", "doesnt", "isnt", "cant", "wont"}  # too common to be funny
+STOP = set("""that this with what have just like your from they them then there their about would could should
+been were will when which into make more some than also need want only does doing done dont don't it's that's what's
+here even much very really still okay yeah sure thing things know think look going gonna should because where while
+these those other after before again same each every over under again file files code using used know make made
+being does doesn't didn't isn't aren't won't can't cant wont them they've you're i'm let's lets please thanks right
+time take give tell said says show find check work works working well good great just also into onto""".split())
 SWEAR = re.compile(r"\b(fuck\w*|shit\w*|wtf|damn\w*|bullshit|crap|stupid|dumb)\b", re.I)
 PLEASE = re.compile(r"\b(please|pls|plz|pelase|plese|pleaes)\b", re.I)
 
@@ -234,7 +240,7 @@ def compute(year):
     for a, b in zip(ds, ds[1:]):
         cur = cur + 1 if (b - a).days == 1 else 1; best = max(best, cur)
     S["streak"] = best
-    top = max(days, key=lambda a: a.get("messageCount", 0)) if days else None
+    top = max(days, key=lambda a: (a.get("sessionCount", 0), a.get("messageCount", 0))) if days else None
     S["top_day"] = (top["date"], top["messageCount"], top.get("sessionCount", 0)) if top else None
     months = collections.Counter()
     for a in days: months[int(a["date"][5:7])] += a.get("messageCount", 0)
@@ -326,6 +332,38 @@ def compute(year):
     S["projects"] = pc.most_common(5)
     S["n_projects"] = len(pc)
     S["absolutely_right"] = S.pop("absolutely_right_tx")
+
+    # project trading cards + graveyard
+    info = {}
+    for h in H:
+        n = project_name(h.get("project"))
+        if not n: continue
+        t = h["timestamp"] / 1000
+        i = info.setdefault(n, {"prompts": 0, "first": t, "last": t, "days": set()})
+        i["prompts"] += 1; i["first"] = min(i["first"], t); i["last"] = max(i["last"], t)
+        i["days"].add(dt.date.fromtimestamp(t))
+    now = max((h["timestamp"] / 1000 for h in H), default=0)
+    raw = {n: i["prompts"] * len(i["days"]) for n, i in info.items()}
+    top_raw = max(raw.values(), default=1)
+    S["cards"] = [dict(name=n, prompts=i["prompts"], days=len(i["days"]),
+                       first=dt.date.fromtimestamp(i["first"]).strftime("%b %-d"),
+                       power=max(1, round(1000 * math.log1p(raw[n]) / math.log1p(top_raw))))
+                  for n, i in sorted(info.items(), key=lambda x: -raw[x[0]])[:4]]
+    S["graveyard"] = [dict(name=n, prompts=i["prompts"], last=dt.date.fromtimestamp(i["last"]).strftime("%b %-d"))
+                      for n, i in sorted(info.items(), key=lambda x: -x[1]["prompts"])
+                      if i["prompts"] >= 15 and now - i["last"] > 30 * 86400][:3]
+    # word of the year
+    wc = collections.Counter(w for p in real for w in re.findall(r"[a-z]{4,}", p.lower()))
+    typo_words = {w for w, _ in S["typos"]}
+    S["word"] = next(((w, c) for w, c in wc.most_common(400) if w not in STOP and w not in typo_words), ("code", 0))
+    # most unhinged prompt
+    def unhinged(p):
+        letters = sum(c.isalpha() for c in p) or 1
+        return (3 * sum(c.isupper() for c in p) / letters + 2 * len(SWEAR.findall(p)) + p.count("?") * 0.5 +
+                p.count("!") * 0.7 + (1 if re.search(r"\b(why|still|again|wtf)\b", p, re.I) else 0) +
+                (1 if re.match(r"\s*(no+|stop|wait)\b", p, re.I) else 0))
+    short = [p.strip() for p in real if 18 <= len(p.strip()) <= 150 and "\n" not in p.strip() and "[Pasted" not in p]
+    S["unhinged"] = max(short, key=unhinged) if short else ""
     # most different sessions you typed into within one 15-minute window
     buckets = collections.defaultdict(set); per_day = collections.defaultdict(set)
     for h in H:
@@ -352,7 +390,14 @@ def demo(year):
                 please=412, thanks=133, swears=58, caps=21, why=377, no=290, fix=640, still=188, longest_prompt=1902,
                 weekday="Wednesday", commands=[("/clear", 211), ("/model", 98), ("/compact", 64), ("/resume", 40)],
                 projects=[("side-project", 1404), ("startup", 990), ("homework", 512), ("dotfiles", 211), ("blog", 98)],
-                n_projects=23, absolutely_right=1337)
+                n_projects=23, absolutely_right=1337, word=("actually", 1204), agents=412, max_parallel=8, fanouts=19,
+                agent_bg=120, workflows=14, sendmsg=33, taskstop=21, sub_share=0.31, peak_concurrent=7,
+                peak_concurrent_at="Mar 14, 1:45 AM", swarm_since=f"{year}-11-01", stats_tokens=29.9e9, overcount=2.05,
+                cards=[dict(name="side-project", prompts=1404, days=88, first="Jan 3", power=1000),
+                       dict(name="startup", prompts=990, days=61, first="Feb 9", power=921),
+                       dict(name="homework", prompts=512, days=40, first="Sep 2", power=812)],
+                graveyard=[dict(name="crypto-bot-v3", prompts=211, last="Mar 14")],
+                unhinged="why is it STILL doing the thing i told you not to do 4 times")
 
 
 PERSONAS = [
@@ -372,6 +417,24 @@ PERSONAS = [
     ("vibe", "The Vibe Coder", "You described the vibe. Claude wrote the code. {tools:,} tool calls later, it shipped.",
      lambda S: 0.9),
 ]
+
+
+def dev_status(S):
+    tot = S["tokens"] or 1
+    ms = S["models"]
+    if not ms: return "Single", "No models. Respect."
+    a = ms[0]; sa = a[0] / tot
+    b = ms[1] if len(ms) > 1 else None; sb = b[0] / tot if b else 0
+    if sa >= 0.6: return f"Married to {a[1]}", f"{sa:.0%} of your tokens went to one model. You know what you like."
+    if b and sb >= 0.15 and sa - sb < 0.15: return f"Love triangle", f"{a[1]} and {b[1]}, almost tied. Neither knows about the other."
+    if S["n_models"] >= 6: return "It's complicated", f"{S['n_models']} models this year. {a[1]} got {sa:.0%}. The rest got your /model switches."
+    return f"Dating {a[1]}", f"{sa:.0%} of your tokens. It's getting serious."
+
+
+COMMITS = {"swarm": "feat: spawn {mp} agents to fix one bug", "typo": 'fix: tpyos (closes #{typo_n})',
+           "night": "chore: commit at 3am, again", "rage": "fix: it. (it is still broken)",
+           "polite": "docs: say please one more time", "marathon": "refactor: never close the session",
+           "vibe": "feat: vibes"}
 
 
 def fmt_big(n):
@@ -394,13 +457,20 @@ def build(S):
                            swears=S["swears"], please=S["please"], ld=S["longest_days"], tools=S["tools"], mp=S.get("max_parallel", 0))
     tweet_lines = [f"my claude code wrapped {S['year']}:", ""]
     tweet_lines.append(f"{fmt_big(S['tokens'])} tokens")
-    if S["cost"] >= 100: tweet_lines.append(f"~${S['cost']:,.0f} at API prices")
+    if S["cost"] >= 100:
+        if S.get("plan"):
+            mu = max(1, dt.date.today().month - int((S.get("first_day") or "2000-01")[5:7]) + 1)
+            tweet_lines.append(f"~${S['cost']:,.0f} of claude at API prices, on a ${S['plan']:,.0f}/mo plan")
+        else:
+            tweet_lines.append(f"~${S['cost']:,.0f} at API prices")
     tweet_lines.append(f"{S['sessions']:,} sessions, {S['streak']}-day streak")
     if S.get("max_parallel", 0) >= 3: tweet_lines.append(f"{S['agents']:,} subagents, up to {S['max_parallel']} running at once")
-    if typo: tweet_lines.append(f"top typo: \"{typo}\" ({typo_n}x)")
     ar = S["absolutely_right"]
     if ar: tweet_lines.append(f"claude said \"you're absolutely right\" {'only ' if ar < 50 else ''}{ar:,} times" + (" (growth)" if ar < 50 else ""))
-    tweet_lines += [f"personality: {plabel}", "", f"get yours: {REPO}", "@claudeai"]
+    st_label, _ = dev_status(S)
+    w_, wn_ = S.get("word", ("", 0))
+    if wn_: tweet_lines.append(f"word of the year: \"{w_}\" ({wn_:,}x)")
+    tweet_lines += [f"relationship status: {st_label.lower()}", f"personality: {plabel}", "", f"get yours: {REPO}", "@claudeai"]
     tweet = "\n".join(tweet_lines)
     intent = "https://x.com/intent/post?text=" + urllib.parse.quote(tweet)
 
@@ -421,6 +491,21 @@ def build(S):
     cmds = " ".join(f'<span class="chip">{e(c)} <b>{n}</b></span>' for c, n in S["commands"])
     typos = "".join(f'<span class="typo">{e(w)}<em>{c}×</em></span>' for w, c in S["typos"])
 
+    status, status_blurb = dev_status(S)
+    commit = COMMITS.get(pkey, "feat: everything").format(mp=S.get("max_parallel", 0), typo_n=typo_n)
+    cards = "".join(
+        f'<div class="tc"><div class="tct"><span class="dim">#{i + 1}</span><span class="pw">{c["power"]}<small>/1000</small></span></div>'
+        f'<div class="tcn">{e(c["name"])}</div><div class="dim tcm">{c["prompts"]:,} prompts · {c["days"]} days · since {c["first"]}</div>'
+        f'<div class="tcb"><i style="width:{c["power"] / 10:.0f}%"></i></div><div class="dim tcm">Ship Power</div></div>'
+        for i, c in enumerate(S.get("cards", [])))
+    grave = "".join(f'<li><span class="dim">†</span> <b>{e(g["name"])}</b> <span class="dim">· {g["prompts"]:,} prompts · last seen {g["last"]}</span></li>'
+                    for g in S.get("graveyard", []))
+    grave_block = (f'<div class="turn"><div class="tool"><span class="dot dead">●</span><span><b>Graveyard</b>(projects you stopped talking about)</span></div>'
+                   f'<ul class="todo">{grave}</ul><div class="res">Gone, but still in node_modules.</div></div>') if grave else ""
+    word, word_n = S.get("word", ("code", 0))
+    unh = S.get("unhinged", "")
+    unh_block = (f'<div class="turn"><div class="tool"><span class="dot warn">●</span><span><b>Your most unhinged prompt</b></span></div>'
+                 f'<div class="prompt big-prompt">{e(unh)}</div><div class="res">Claude replied. Politely.</div></div>') if unh else ""
     funny = []
     if S["absolutely_right"]: funny.append((S["absolutely_right"], "times Claude said “You're absolutely right”" + (". Only. Growth." if S["absolutely_right"] < 50 else "")))
     if S["please"]: funny.append((S["please"], "times you said please"))
@@ -432,11 +517,14 @@ def build(S):
     if S["thanks"]: funny.append((S["thanks"], "thank-yous"))
     funny_html = "".join(f'<div class="fs"><b>{n:,}</b><span>{e(l)}</span></div>' for n, l in funny[:6])
 
-    cost_line = (f'<div class="huge accent">${S["cost"]:,.0f}</div><p class="dim">What {fmt_big(S["tokens"])} tokens would cost at API list prices. '
+    months_used = len({d[:7] for d in [S.get("first_day") or ""] if d}) and max(1, (dt.date.today().month - int((S.get("first_day") or "2000-01")[5:7]) + 1))
+    paid = S.get("plan", 0) * months_used
+    plan_txt = (f'You paid about ${paid:,.0f} for it. That\'s {S["cost"] / paid:,.0f}x. ' if paid else "")
+    cost_line = (f'<div class="huge accent">${S["cost"]:,.0f}</div><p class="dim">{plan_txt}What {fmt_big(S["tokens"])} tokens would cost at API list prices. '
                  f'Each message counted once, cache reads included. Your subscription took that hit for you.</p>') if S["cost"] >= 1 else ""
     top_day = S["top_day"]
     top_day_txt = (f"Your biggest day was {dt.date.fromisoformat(top_day[0]).strftime('%B %-d')}: "
-                   f"{top_day[1]:,} messages across {top_day[2]:,} sessions.") if top_day else ""
+                   f"{top_day[2]:,} sessions started.") if top_day else ""
     first_txt = dt.date.fromisoformat(S["first_day"]).strftime("%B %-d") if S["first_day"] else "January"
 
     V = dict(
@@ -460,6 +548,9 @@ def build(S):
         PEAKC=str(S.get("peak_concurrent", 0)), PEAKCAT=S.get("peak_concurrent_at", ""),
         MAXDAY=str(S.get("max_sessions_day", 0)), SHELL=f'{S.get("shell", 0):,}',
         SWARMSINCE=(dt.date.fromisoformat(S["swarm_since"]).strftime("%B %-d") if S.get("swarm_since") else "the start"),
+        STATUS=e(status), STATUSBLURB=e(status_blurb), COMMIT=e(commit), CARDS=cards, GRAVE=grave_block,
+        WORD=e(word), WORDN=f"{word_n:,}", UNHINGED=unh_block,
+        CARD_EXTRA=(f'{S.get("max_parallel")} agents at once' if S.get("max_parallel", 0) >= 3 else f'{S["streak"]}-day streak'),
         CARD_TYPO=(f'<div><b>“{e(typo)}”</b><span>top typo · {typo_n}×</span></div>' if typo else
                    f'<div><b>{S["streak"]}</b><span>day streak</span></div>'),
     )
@@ -514,6 +605,13 @@ ul.todo{list-style:none;margin:0;padding:0 0 0 22px;display:flex;flex-direction:
 .funny{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,240px),1fr));gap:14px}
 .fs{background:var(--panel);border-radius:8px;padding:14px 16px;display:flex;flex-direction:column}
 .fs b{font-family:var(--serif);font-weight:400;font-size:42px;line-height:1;color:var(--accent);font-variant-numeric:tabular-nums}.fs span{color:var(--dim);font-size:13px}
+.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,180px),1fr));gap:12px}
+.tc{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px;display:flex;flex-direction:column;gap:6px}
+.tct{display:flex;justify-content:space-between;align-items:baseline}.pw{font-family:var(--serif);font-size:34px;color:var(--accent);line-height:1}.pw small{font-family:var(--mono);font-size:11px;color:var(--dim)}
+.tcn{font-weight:700;font-size:17px;overflow-wrap:anywhere}.tcm{font-size:12px}.tcb{height:6px;background:var(--line);border-radius:3px;overflow:hidden}.tcb i{display:block;height:100%;background:var(--accent)}
+.big-prompt{font-size:clamp(17px,2.6vw,22px);line-height:1.4;overflow-wrap:anywhere}
+.commit{background:var(--panel);border-radius:8px;padding:14px 16px;font-size:clamp(15px,2.4vw,20px);color:var(--ok);overflow-wrap:anywhere}
+.tool .dot.dead{color:var(--dim)}
 .perm{border:1px solid var(--warn);border-radius:10px;padding:20px 22px;display:flex;flex-direction:column;gap:12px}
 .perm .q{color:var(--warn);font-weight:700}.perm ol{margin:0;padding-left:0;list-style:none;display:flex;flex-direction:column;gap:4px}
 .perm li.sel{color:var(--accent)}.perm li.sel::before{content:"❯ "}.perm li:not(.sel){padding-left:2ch}
@@ -536,7 +634,7 @@ ul.todo{list-style:none;margin:0;padding:0 0 0 22px;display:flex;flex-direction:
 <div class="say"><span class="dot">●</span><span>Okay. I have looked at your year. We need to talk.</span></div></div>
 
 <div class="turn"><div class="huge">{{SESSIONS}}</div><h2>sessions. You opened me on <em>{{DAYS}}</em> different days.</h2>
-<div class="stats"><div><b>{{MESSAGES}}</b><span>messages</span></div><div><b>{{TOOLS}}</b><span>tool calls</span></div>
+<div class="stats"><div><b>{{TOOLS}}</b><span>tool calls</span></div>
 <div><b>{{PROMPTS}}</b><span>prompts you typed</span></div><div><b>{{STREAK}}</b><span>day streak</span></div></div></div>
 
 <div class="turn"><div class="tool"><span class="dot">●</span><span><b>Bash</b>(estimate --what-if-you-paid-api-prices)</span></div>
@@ -545,14 +643,16 @@ ul.todo{list-style:none;margin:0;padding:0 0 0 22px;display:flex;flex-direction:
 {{OVERBLOCK}}
 
 <div class="turn"><div class="tool"><span class="dot">●</span><span><b>Update Todos</b></span></div>
-<h2>Your #1 project was <em>{{TOPPROJ}}</em>.</h2><ul class="todo">{{TODOS}}</ul>
+<h2>Your #1 project was <em>{{TOPPROJ}}</em>.</h2><div class="cards">{{CARDS}}</div>
 <div class="res">{{NPROJ}} projects total. Some of them were finished.</div></div>
+{{GRAVE}}
 
 <div class="turn"><div class="tool"><span class="dot">●</span><span><b>/model</b> history</span></div>
 <h2>On repeat: <em>{{TOPMODEL}}</em>.</h2><div style="display:flex;flex-direction:column;gap:10px">{{MODELS}}</div>
-<div class="res">You tried {{NMODELS}} models this year. You always came back.</div></div>
+<div class="res">You tried {{NMODELS}} models this year.</div></div>
+<div class="turn"><div class="dim">Relationship status</div><div class="huge">{{STATUS}}</div><p class="dim">{{STATUSBLURB}}</p></div>
 
-<div class="turn"><h2>Messages by month.</h2><div class="months" role="img" aria-label="Messages per month">{{MONTHS}}</div>
+<div class="turn"><h2>Activity by month.</h2><div class="months" role="img" aria-label="Activity per month">{{MONTHS}}</div>
 <div class="res">{{TOPDAY}}</div></div>
 
 <div class="turn"><h2>Peak hour: <em>{{PEAK}}</em>. Favorite day: {{WEEKDAY}}.</h2>
@@ -561,11 +661,14 @@ ul.todo{list-style:none;margin:0;padding:0 0 0 22px;display:flex;flex-direction:
 
 {{SWARMBLOCK}}
 <div class="turn"><div class="tool"><span class="dot">●</span><span><b>Context</b> left until auto-compact: 0%</span></div>
-<div class="huge">{{LONGD}} days</div><h2>Your longest session. {{LONGM}} messages without closing the tab.</h2></div>
+<div class="huge">{{LONGD}} days</div><h2>Your longest session. You never closed the tab.</h2></div>
 
 <div class="turn"><div class="tool"><span class="dot">●</span><span><b>Grep</b>(pattern: "your prompts")</span></div>
 <div class="big">{{WORDS}} words</div><p class="dim">That's {{NOVELS}} novels of instructions. Your longest prompt was {{LONGP}} words. {{TYPOLINE}}</p>
-<div>{{TYPOS}}</div><div class="funny">{{FUNNY}}</div></div>
+<div>{{TYPOS}}</div>
+<h2>Word of the year: <em>“{{WORD}}”</em>. You said it {{WORDN}} times.</h2>
+<div class="funny">{{FUNNY}}</div></div>
+{{UNHINGED}}
 
 <div class="turn"><div class="tool"><span class="dot">●</span><span><b>Most-used commands</b></span></div><div>{{CMDS}}</div></div>
 
@@ -573,6 +676,9 @@ ul.todo{list-style:none;margin:0;padding:0 0 0 22px;display:flex;flex-direction:
 <h2>{{PLABEL}}</h2><p style="margin:0">{{PBLURB}}</p>
 <div class="q">Do you want to proceed into {{YEAR_NEXT}}?</div>
 <ol><li class="sel">1. Yes</li><li>2. Yes, and don't ask again</li><li>3. No, and tell Claude what to do differently (esc)</li></ol></div></div>
+
+<div class="turn"><div class="tool"><span class="dot">●</span><span><b>Bash</b>(git commit your year)</span></div>
+<div class="commit">git commit -m "{{COMMIT}}"</div></div>
 
 <div class="turn share"><h2>Share it.</h2><pre id="tweet">{{TWEET}}</pre>
 <div class="btns"><a class="btn" href="{{INTENT}}" target="_blank" rel="noopener">Post on X</a>
@@ -587,22 +693,22 @@ navigator.clipboard&&navigator.clipboard.writeText(t).then(()=>{this.textContent
 
 CARD = """<!doctype html><html><head><meta charset="utf-8">""" + FONTS + """<style>""" + BASE_CSS + """
 html,body{width:1200px;height:675px;overflow:hidden}
-.c{width:1200px;height:675px;padding:56px 64px;display:flex;flex-direction:column;justify-content:space-between;
+.c{width:1200px;height:675px;padding:52px 64px;display:flex;flex-direction:column;justify-content:space-between;
 background:radial-gradient(900px 500px at 100% 0%,rgba(217,119,87,.28),transparent 60%),var(--bg)}
 .top{display:flex;justify-content:space-between;align-items:center;font-size:20px}
 .top b .accent{margin-right:10px}
-.hero{font-family:var(--serif);font-size:150px;line-height:.85;letter-spacing:-.02em}
-.sub{font-size:24px;color:var(--dim);margin-top:8px}
-.row{display:grid;grid-template-columns:repeat(4,1fr);gap:28px;border-top:1px solid var(--line);padding-top:24px}
-.row div{display:flex;flex-direction:column}.row b{font-family:var(--serif);font-weight:400;font-size:52px;line-height:1.05;color:var(--fg)}
-.row span{color:var(--dim);font-size:16px}
-.p{font-size:22px}.p em{font-style:normal;color:var(--accent);font-weight:700}
+.hero{font-family:var(--serif);font-size:140px;line-height:.85;letter-spacing:-.02em}
+.sub{font-size:22px;color:var(--dim);margin-top:10px}
+.row{display:grid;grid-template-columns:1.25fr 1fr 1fr;gap:28px;border-top:1px solid var(--line);padding-top:22px}
+.row div{display:flex;flex-direction:column;min-width:0}.row b{font-family:var(--serif);font-weight:400;font-size:44px;line-height:1.05;color:var(--fg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.row span{color:var(--dim);font-size:15px}
+.p{font-size:21px;color:var(--ok)}
 </style></head><body><div class="c">
 <div class="top"><b><span class="accent">✻</span>Claude Code Wrapped {{YEAR}}</b><span class="dim">{{REPO}}</span></div>
-<div><div class="hero"><span class="accent">{{TOKENS}}</span> tokens</div><div class="sub">{{SESSIONS}} sessions · {{TOOLS}} tool calls · {{DAYS}} days</div></div>
-<div class="row"><div><b>{{COST_SHORT}}</b><span>at API prices</span></div><div><b>{{STREAK}}</b><span>day streak</span></div>
-{{CARD_TYPO}}<div><b>{{TOPMODEL}}</b><span>top model</span></div></div>
-<div class="p">Personality: <em>{{PLABEL}}</em></div>
+<div><div class="hero"><span class="accent">{{COST_SHORT}}</span> of Claude</div><div class="sub">{{TOKENS}} tokens at API prices · {{SESSIONS}} sessions · {{CARD_EXTRA}}</div></div>
+<div class="row"><div><b>{{PLABEL}}</b><span>personality</span></div><div><b>{{STATUS}}</b><span>relationship status</span></div>
+<div><b>“{{WORD}}”</b><span>word of the year · {{WORDN}}×</span></div></div>
+<div class="p">$ git commit -m "{{COMMIT}}"</div>
 </div></body></html>"""
 
 
@@ -642,8 +748,18 @@ def main():
     ap.add_argument("--demo", action="store_true", help="use made-up numbers")
     ap.add_argument("--no-open", action="store_true")
     ap.add_argument("--json", action="store_true", help="print raw stats as JSON")
+    ap.add_argument("--private", action="store_true", help="hide project names and your prompts")
+    ap.add_argument("--plan", type=float, default=0, help="your monthly plan price in $, e.g. 200")
     a = ap.parse_args()
     S = demo(a.year) if a.demo else compute(a.year)
+    S["plan"] = a.plan
+    if a.private:
+        alias = {}
+        def hide(n): return alias.setdefault(n, f"project-{len(alias) + 1}")
+        S["projects"] = [(hide(n), c) for n, c in S.get("projects", [])]
+        for c in S.get("cards", []): c["name"] = hide(c["name"])
+        for g in S.get("graveyard", []): g["name"] = hide(g["name"])
+        S["unhinged"] = ""
     if a.json:
         print(json.dumps(S, indent=2, default=str)); return
     page, card, tweet = build(S)
